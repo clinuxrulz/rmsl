@@ -198,5 +198,5 @@ export function sampling(image: Texture): MeshBasicMaterial {
 
 /** The byte offset the uniform layout gives a uniform of an entry's program. */
 export function offsetOf(entry: any, slot: string): number {
-  return entry.layoutMembers.find((m: any) => m.name === slot)!.offset;
+  return entry.compiled.layoutMembers.find((m: any) => m.name === slot)!.offset;
 }

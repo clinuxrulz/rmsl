@@ -1,4 +1,5 @@
 import type { GLSLPrecision } from "../../glsl";
+import { EventDispatcher } from "../core/EventDispatcher";
 
 /** Which faces a material draws. */
 export enum Side {
@@ -19,7 +20,12 @@ export enum Blending {
  * renderer reads to set blending, depth and culling, plus a shared type
  * marker so renderers can tell materials apart.
  */
-export class Material {
+export class Material extends EventDispatcher {
+  private static nextId = 0;
+
+  /** A number no other material has, drawn in the order materials are made, as three.js gives one. */
+  readonly id: number = Material.nextId++;
+
   name = "";
   side: Side = Side.FrontSide;
   transparent = false;
@@ -50,6 +56,21 @@ export class Material {
   /** Marks the material changed, raising `version`, as in three.js. Reading it gives `undefined`, as in three.js. */
   set needsUpdate(value: boolean) {
     if (value) this.version++;
+  }
+
+  /**
+   * Release the programs every renderer compiled for this material, like
+   * three.js's `Material.dispose()`. Renderers listen for the `dispose` event
+   * and drop their own programs, so a material drawn by two renderers frees
+   * both.
+   *
+   * The material itself stays usable: drawing with it again builds and
+   * compiles its programs afresh. Call this when a material leaves the scene
+   * for good, rather than waiting for `renderer.dispose()`, which frees
+   * everything the renderer holds at once.
+   */
+  dispose(): void {
+    this.dispatchEvent({ type: "dispose" });
   }
 
   readonly isMaterial = true;

@@ -128,9 +128,10 @@ object, material) and build the WebGPU uniform-buffer layout.
 
 Both renderers clear to `scene.background` when it is a `Color`, and to the
 colour `setClearColor` set when it is `null`, the default, as in three.js. They
-clear even when the scene has nothing to draw. They draw opaque meshes in
-scene-graph order, then transparent meshes (`material.transparent = true`) from
-the farthest to the nearest, so each blends over what lies behind it. A mesh
+clear even when the scene has nothing to draw. They draw opaque meshes grouped
+by material, each group in scene-graph order, then transparent meshes
+(`material.transparent = true`) from the farthest to the nearest, so each blends
+over what lies behind it. A mesh
 whose world matrix mirrors it, such as one scaled by -1 along an axis, winds
 its front face clockwise, as in three.js, so its material's `side` shows the
 same faces it shows unmirrored.
@@ -180,13 +181,21 @@ renderer draws from a vertex array of its own either way, so it never changes
 the application's.
 
 `setClearColor`, `setSize`, `setAnimationLoop`, `render(scene, camera)`.
-Programs are compiled per material and cached; vertex and index buffers per attribute;
-uniforms are uploaded per draw, grouped by scope:
+Programs are compiled once for each shader a graph builds and cached, so
+materials that build the same graph — the same nodes, names and ordered uniforms,
+attributes, varyings and samplers, whatever their uniform values — draw with one
+compiled program, as three.js's node materials share one; vertex and index
+buffers are cached per attribute. Uniforms are uploaded grouped by scope:
 
 - **camera** — `projectionMatrix`, `viewMatrix`, `cameraPosition`
 - **object** — `modelMatrix`, `normalMatrix` (per mesh)
 - **material** — color/roughness/metalness/emissive, lights, and any custom
   uniforms declared through the builder
+
+A material uniform belongs to the material, not the mesh, so it uploads once for
+each material and program of a frame, while object uniforms upload on every
+draw. A material drawn by several meshes must therefore read its value from the
+material alone, as three.js's materials do.
 
 `render(scene, camera, target?)` draws onto a `WebGLRenderTarget` instead of
 the canvas when one is given, keeping its own color and depth. A target draws
@@ -205,7 +214,8 @@ confirms the transfer landed, typically a frame or a few later.
 `antialias` option and draws with one sample, onto the canvas and into a
 target, and that `readPixels(target, out?)` returns a promise, since WebGPU reads a texture back only
 asynchronously; it gives the same RGBA bytes, the bottom row first, as the
-WebGL renderer's. Uniform values are packed into
+WebGL renderer's. Pipelines and WGSL modules are shared across materials by the
+same graph key as the WebGL renderer's programs. Uniform values are packed into
 per-program ring buffers using the same layout the WGSL compiler emits, so
 per-draw writes never race the previous draw.
 
@@ -315,6 +325,27 @@ it, or with another geometry that shares one of its attributes, uploads the
 attribute into a fresh buffer. Use it for a geometry that leaves the
 scene for good — a chunk of terrain scrolled out of the world, a mesh torn down
 — rather than waiting for `renderer.dispose()`.
+
+### Material lifetime
+
+A renderer compiles a material's program on its first draw and holds it, along
+with the programs it shares with materials of the same graph, until the material
+or the renderer is disposed. `material.dispose()` gives back the programs every
+renderer compiled for it:
+
+```typescript
+const material = new MeshStandardMaterial();
+// ... draw with it ...
+material.dispose(); // every renderer drops its programs for this material
+```
+
+Like a texture's, it dispatches a `dispose` event that each renderer answers for
+its own programs, so a material drawn by a WebGL and a WebGPU renderer frees
+both. A program that several materials share is deleted when the last of them
+lets go. The material object stays usable: drawing with it again compiles its
+programs afresh. Use it for a material that leaves the scene for good, rather
+than waiting for `renderer.dispose()`, which frees everything the renderer holds
+at once.
 
 ### Lights
 

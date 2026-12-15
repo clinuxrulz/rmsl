@@ -728,28 +728,29 @@ This document is the project. It holds the theory of rmsl: why it is the way it 
     - [`@spec a-webgpu-draw-keeps-its-own-uniforms-however-many-draws-a-frame-has`](#spec-a-webgpu-draw-keeps-its-own-uniforms-however-many-draws-a-frame-has) — Each draw of a frame on the WebGPU renderer reads its own uniforms, whatever the number of draws in the frame.
     - [`@spec a-webgpu-renderer-frees-the-uniform-buffers-it-no-longer-uses`](#spec-a-webgpu-renderer-frees-the-uniform-buffers-it-no-longer-uses) — The WebGPU renderer frees the uniform buffer of a pipeline it replaces, and shrinks a program's uniform ring once a frame needs far fewer slots.
     - [`@spec a-renderer-supplies-the-camera-and-object-uniforms`](#spec-a-renderer-supplies-the-camera-and-object-uniforms) — A renderer gives a program the camera's projection, view and position, the object's world and normal matrices, and its own resolution. It gives nothing for a name it does not know.
-    - [`@spec a-program-is-compiled-once-per-signature`](#spec-a-program-is-compiled-once-per-signature) — A renderer compiles a material once for each light set, in order, and each instancing flag of the mesh.
+    - [`@spec a-program-is-compiled-once-per-signature`](#spec-a-program-is-compiled-once-per-signature) — A renderer compiles a material once for each light set, in order, and each instancing flag of the mesh. Two materials whose graphs agree share one compiled program, whatever their uniform values.
+    - [`@spec a-material-uniform-uploads-once-for-each-material-of-a-frame`](#spec-a-material-uniform-uploads-once-for-each-material-of-a-frame) — A material uniform's value comes from the material, not the mesh, so a renderer uploads it once for each material and program of a frame. Object uniforms upload again for every draw.
     - [`@spec a-uniform-uploads-in-the-shape-its-type-has`](#spec-a-uniform-uploads-in-the-shape-its-type-has) — A renderer uploads a scalar uniform as a scalar and a vector or matrix, square or not, as an array. An integer uniform goes up as an integer, and each column of three components is padded to 16 bytes, as WGSL reads it. It places every uniform a material collects in the WGSL layout.
     - [`@spec an-instanced-attribute-comes-from-its-mesh`](#spec-an-instanced-attribute-comes-from-its-mesh) — A renderer reads an instanced attribute from the geometry, or from the mesh that owns it when the geometry has none. Its WGSL locations match the compiler's.
     - [`@spec each-sampler-gets-its-own-texture`](#spec-each-sampler-gets-its-own-texture) — Several samplers in one draw each read their own texture.
     - [`@spec the-webgpu-renderer-shares-one-sampler-per-state`](#spec-the-webgpu-renderer-shares-one-sampler-per-state) — The WebGPU renderer makes one sampler for each combination of filters and wrap, described as the texture asks, and binds each sampler by its type. When a texture's version changes, it rebinds the texture only if its sampler state changed.
     - [`@spec a-sampler-change-takes-effect-after-needs-update`](#spec-a-sampler-change-takes-effect-after-needs-update) — A change to a texture's filters or wrap takes effect on both renderers at the first render after `texture.needsUpdate = true`, and not before, as a change to its image does.
     - [`@spec a-changed-texture-shows-on-the-next-render`](#spec-a-changed-texture-shows-on-the-next-render) — A texture whose image changes uploads again on the next render, and a texture that does not change stays as it is. The renderer replaces and binds again a texture whose size changes.
-    - [`@spec a-disposed-resource-is-freed-by-every-renderer-holding-it`](#spec-a-disposed-resource-is-freed-by-every-renderer-holding-it) — Disposing a geometry or a texture tells every renderer that holds it. Each frees its own copy and uploads it again if it draws it again, and pipelines that do not use it stay as they are. A disposed renderer stops listening.
+    - [`@spec a-disposed-resource-is-freed-by-every-renderer-holding-it`](#spec-a-disposed-resource-is-freed-by-every-renderer-holding-it) — Disposing a geometry, a texture or a material tells every renderer that holds it. Each frees its own copy and uploads it again if it draws it again, and pipelines that do not use it stay as they are. A disposed renderer stops listening, and a program that several materials share is deleted when the last of them lets go.
     - [`@spec a-render-target-reads-its-pixels-back`](#spec-a-render-target-reads-its-pixels-back) — A renderer draws into a render target and reads its pixels back as RGBA bytes, the bottom row first, alike on both renderers: on WebGL at once, or asynchronously without stalling the pipeline, and on WebGPU through a promise, since WebGPU reads a texture back only asynchronously.
-    - [`@spec a-material-draws-the-texture-a-target-drew-into`](#spec-a-material-draws-the-texture-a-target-drew-into) — A render target's colour attachment is a texture a material samples, so a pass draws from the surface an earlier pass drew into without a readback. Resizing the target keeps the same texture object, and a material that names it draws the new attachment.
     - [`@spec a-mesh-draws-the-slice-its-draw-range-selects`](#spec-a-mesh-draws-the-slice-its-draw-range-selects) — A mesh draws only the vertices its `drawRange` selects from its geometry, cut to the geometry's indices, or to its vertices when it has no index. A geometry with neither, whose vertex stage places its vertices itself, draws its range uncut. A range that selects none, or no end, draws nothing.
     - [`@spec a-texture-is-bound-to-every-stage-that-samples-it`](#spec-a-texture-is-bound-to-every-stage-that-samples-it) — A renderer binds a texture to every stage that samples it, the vertex stage included.
     - [`@spec a-data-texture-uploads-in-the-type-it-names`](#spec-a-data-texture-uploads-in-the-type-it-names) — A data texture uploads in the element type its `type` names, so a float texture holds floats. A float texture filters linearly where the device can, and reads its nearest texel where it cannot.
     - [`@spec a-renderer-blends-and-depth-tests-as-the-material-asks`](#spec-a-renderer-blends-and-depth-tests-as-the-material-asks) — A renderer blends and depth-tests each draw as its material's `transparent`, `blending`, `depthTest` and `depthWrite` ask.
       - [`@spec a-draw-takes-its-material-blend-and-depth-state`](#spec-a-draw-takes-its-material-blend-and-depth-state) — A draw blends as its material's `transparent` and `blending` ask, and depth-tests and writes depth as its `depthTest` and `depthWrite` ask. A renderer reads them at each draw, so a change to them takes effect without `needsUpdate`.
-      - [`@spec a-renderer-draws-transparent-meshes-back-to-front`](#spec-a-renderer-draws-transparent-meshes-back-to-front) — A renderer draws opaque meshes first, then transparent meshes from the farthest to the nearest.
+      - [`@spec a-renderer-draws-transparent-meshes-back-to-front`](#spec-a-renderer-draws-transparent-meshes-back-to-front) — A renderer draws opaque meshes grouped by material, each group in scene-graph order, then transparent meshes from the farthest to the nearest.
     - [`@spec a-mirrored-mesh-shows-the-faces-its-material-asks-for`](#spec-a-mirrored-mesh-shows-the-faces-its-material-asks-for) — A mesh whose world matrix mirrors it, with a negative determinant, draws with its front face wound clockwise on both renderers. Its material's `side` then culls the faces it culls on a mesh that is not mirrored.
     - [`@spec render-clears-the-canvas-on-every-call`](#spec-render-clears-the-canvas-on-every-call) — `render` clears the canvas to the clear colour on every call, whatever the scene holds.
       - [`@spec a-scene-that-draws-nothing-still-clears`](#spec-a-scene-that-draws-nothing-still-clears) — `render` of a scene with nothing to draw clears the canvas, as a scene with meshes does.
       - [`@spec render-clears-to-the-scene-background`](#spec-render-clears-to-the-scene-background) — `render` clears to the scene's background colour when the scene has one, and to the clear colour otherwise.
     - [`@spec the-webgpu-renderer-declares-one-uniform-struct-in-both-stages`](#spec-the-webgpu-renderer-declares-one-uniform-struct-in-both-stages) — The WebGPU renderer declares every uniform of a material in both stages, so the vertex and fragment shaders read one struct at the same offsets.
     - [`@spec a-render-target-takes-its-new-size-on-the-next-render`](#spec-a-render-target-takes-its-new-size-on-the-next-render) — A renderer draws a render target at its new size on the next render after its width or height changes, and frees the old storage.
+    - [`@spec a-material-draws-the-texture-a-target-drew-into`](#spec-a-material-draws-the-texture-a-target-drew-into) — A render target's colour attachment is a texture a material samples, so a pass draws from the surface an earlier pass drew into without a readback. Resizing the target keeps the same texture object, and a material that names it draws the new attachment.
     - [`@spec a-sampler-without-a-texture-reads-black`](#spec-a-sampler-without-a-texture-reads-black) — A sampler that its material gives no texture reads opaque black on every renderer.
     - [`@spec a-changed-attribute-uploads-only-its-update-range`](#spec-a-changed-attribute-uploads-only-its-update-range) — A renderer uploads only the ranges of a changed attribute that `addUpdateRange(start, count)` marked, merged where they touch, and the whole attribute when it marked none. It clears the ranges once it uploads them, as three.js does. Another renderer whose buffer lacks a change whose ranges were cleared uploads the attribute whole.
   - [`@spec the-application-reaches-an-input-through-its-node`](#spec-the-application-reaches-an-input-through-its-node) — A uniform, attribute or varying node carries its [slot](#term-slot) name in `.name`, and `isUniformNode`, `isAttributeNode` and `isVaryingNode` tell the kinds apart.
@@ -1249,6 +1250,7 @@ Each choice below that a unit depends on has a spec that states what the axioms 
    2. A `baseVertex` option, added to each index before it names a vertex. It costs an addition per index, and a test on each target.
 
    The recommended answer is the first, until a user needs it.
+
 2. **Whether to report the provoking vertex of an odd strip triangle to gpuweb.** The WebGPU specification puts vertex `k + 1` first in an odd strip triangle ([`fact-the-webgpu-specification-puts-vertex-k-plus-1-first-in-an-odd-strip-triangle`](#fact-the-webgpu-specification-puts-vertex-k-plus-1-first-in-an-odd-strip-triangle)), and every implementation measured gives vertex `k` ([`fact-webgpu-implementations-take-a-strip-triangles-flat-value-from-strip-vertex-k`](#fact-webgpu-implementations-take-a-strip-triangles-flat-value-from-strip-vertex-k)). No unit depends on the answer.
 3. **Whether a CPU draw caps the vertices it holds at once.** A CPU draw keeps the position and varyings of each vertex it shades until it has drawn its triangles. Its memory grows with the vertices it names. WebGPU runs a draw's vertices as a stream. A draw of a huge count, over a program that reads no attribute, ends there, where a CPU draw can run out of memory. [`spec-a-cpu-draw-whose-range-passes-an-attribute-is-refused`](#spec-a-cpu-draw-whose-range-passes-an-attribute-is-refused) bounds the count of a draw that reads an attribute. A draw that reads none and starts near 4294967295 also names vertices past it, which wrap to 0 in the table of the vertices a draw names; WebGPU leaves the `vertex_index` of such a vertex unspecified. The options:
    1. No cap: the draw throws whatever the engine throws when it cannot grow its memory. It costs nothing.
@@ -1256,6 +1258,7 @@ Each choice below that a unit depends on has a spec that states what the axioms 
    3. Drawing in batches of vertices, each assembled and drawn before the next. It costs a strip or an index range that spans two batches, which must carry its last vertices over.
 
    The recommended answer is the second.
+
 4. **Which pixels a line or a point shades.** `createGlsl` draws lines and points through its `mode`, and `createWgsl` through its `topology`, but the CPU targets draw only triangles, and no unit says which pixels a line or a point covers on the two GPU targets or whether they agree. [`spec-every-target-shades-a-pixel-by-its-centre-alone`](#spec-every-target-shades-a-pixel-by-its-centre-alone) holds one sample for them and leaves the rest here. The options: state the GPU targets' rules as exceptions under a program-level spec once a probe measures them, at the cost of a probe per primitive and per driver; or scope lines and points out of the one-program axiom, at the cost of a program that draws them meaning something else on each GPU target. A first look through the tests of `createGlsl` and `createWgsl` on Chromium found that the two lines they draw shade different pixels on WebGL 2 on SwiftShader, on WebGL 2 on Metal and on WebGPU on Metal, and that a GLSL point has no defined size, since the vertex stage never writes `gl_PointSize`: SwiftShader fills the 4×4 canvas and Metal draws nothing. Recommendation: give a GLSL point the size 1 WebGPU gives every point, then probe lines per driver and state them as exceptions. Until then, the GLSL leaf of the spec claims triangles and lines only. Issue #338.
 5. **Whether `createGlsl` adopts every attribute of a WebGL 2 context a canvas already has, or refuses the ones that change its pixels against the other targets, such as `alpha: false`.** [`spec-the-glsl-adapter-draws-with-the-context-a-canvas-has`](#spec-the-glsl-adapter-draws-with-the-context-a-canvas-has) states today's behaviour, adopting every attribute, and links here. The options: adopt every attribute, at the cost of a draw whose alpha differs from `createWgsl`'s on the same program, decided by whoever made the context; or refuse such a context with a usage error, at the cost of a page that made its own context with those attributes no longer drawing with `createGlsl` on that canvas. Refusing also stops short of the drawing buffer's format: `drawingBufferStorage` sets it with a method called on the context after the context exists, not with an attribute the context is made with, so a refusal at `attach` cannot see a call made after it. Copying through a framebuffer of one sample is no third option, since it cannot give a drawing buffer without alpha an alpha channel. Recommendation: keep adopting, as for the samples, and say so in the documentation, since the application made the context and asked for those attributes. Issue #339.
 
@@ -5683,7 +5686,17 @@ This follows because a renderer that owns what it uploads frees what nothing rea
 
 #### @spec a-program-is-compiled-once-per-signature
 
-> A renderer compiles a material once for each light set, in order, and each instancing flag of the mesh.
+> A renderer compiles a material once for each light set, in order, and each instancing flag of the mesh. Two materials whose graphs agree share one compiled program, whatever their uniform values.
+
+This follows because a program is the graph, not the material. Its key is the graph's node kinds, operands and names, and its ordered uniforms, attributes, varyings and samplers. A colour or an opacity is a uniform value, which each material uploads for itself. Two materials that differ only in their values so draw with one program, as three.js's node materials share one by a hash of their graph. A shared program binds by its binding names, so the generated name of an attribute or varying node does not divide materials that read the same inputs.
+
+#### @spec a-material-uniform-uploads-once-for-each-material-of-a-frame
+
+> A material uniform's value comes from the material, not the mesh, so a renderer uploads it once for each material and program of a frame. Object uniforms upload again for every draw.
+
+Derives from: [`spec-a-material-uniform-has-a-scope-and-a-live-value`](#spec-a-material-uniform-has-a-scope-and-a-live-value)
+
+This follows because three.js uploads a material's uniforms when the program or the material changes, and an object's on every draw. A material uniform that read the mesh would be a per-draw value wearing a material's name. A renderer that uploaded it once would draw one mesh's value on every mesh.
 
 #### @spec a-uniform-uploads-in-the-shape-its-type-has
 
@@ -5715,7 +5728,7 @@ This follows because three.js writes a texture's sampler state only when the tex
 
 #### @spec a-disposed-resource-is-freed-by-every-renderer-holding-it
 
-> Disposing a geometry or a texture tells every renderer that holds it. Each frees its own copy and uploads it again if it draws it again, and pipelines that do not use it stay as they are. A disposed renderer stops listening.
+> Disposing a geometry, a texture or a material tells every renderer that holds it. Each frees its own copy and uploads it again if it draws it again, and pipelines that do not use it stay as they are. A disposed renderer stops listening, and a program that several materials share is deleted when the last of them lets go.
 
 #### @spec a-render-target-reads-its-pixels-back
 
@@ -5759,11 +5772,11 @@ This follows because the WebGL renderer sets them for each draw, and a renderer 
 
 ##### @spec a-renderer-draws-transparent-meshes-back-to-front
 
-> A renderer draws opaque meshes first, then transparent meshes from the farthest to the nearest.
+> A renderer draws opaque meshes grouped by material, each group in scene-graph order, then transparent meshes from the farthest to the nearest.
 
 Derives from: [`fact-three-js-renders-opaque-before-transparent-objects`](#fact-three-js-renders-opaque-before-transparent-objects), [`fact-three-js-sorts-transparent-objects-back-to-front`](#fact-three-js-sorts-transparent-objects-back-to-front)
 
-This follows because three.js sorts its transparent list back to front, so each transparent mesh blends over what lies behind it.
+This follows because three.js sorts its opaque list by material and its transparent list back to front, so a renderer draws each material's meshes together and each transparent mesh blends over what lies behind it.
 
 #### @spec a-mirrored-mesh-shows-the-faces-its-material-asks-for
 

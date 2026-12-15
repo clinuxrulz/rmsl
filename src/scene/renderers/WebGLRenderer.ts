@@ -26,6 +26,7 @@ import type { Texture } from "../textures/Texture";
 import type { DataTexture } from "../textures/DataTexture";
 import type { NodeMaterial, MaterialProgram } from "../materials/NodeMaterial";
 import { Blending, Side } from "../materials/Material";
+import { materialProgramKey } from "../materials/nodes/cacheKey";
 import {
   blankTexture,
   cameraUniformValue,
@@ -35,7 +36,7 @@ import {
   isIntegerSampler,
   mergedUpdateRanges,
   objectUniformValue,
-  lightsSignature,
+  LightSignature,
   shaderPrecision,
   toBufferView,
   samplerState,
@@ -54,13 +55,30 @@ import {
 } from "./common";
 import { attributeShape, VERTEX_FORMATS, vertexFormatOf } from "../../backends/vertex-format";
 
+/**
+ * The GL program a `MaterialProgram` compiles to, shared by every material
+ * whose graph gives the same `materialProgramKey`. It holds what belongs to
+ * the shader itself — the program, the locations reflection gave — not the
+ * uniform values, which stay on each material's `ProgramEntry`.
+ */
+interface CompiledProgram {
+  key: string;
+  glProgram: WebGLProgram;
+  /** The source each stage was compiled from, so its shader is released with the program. */
+  vertexSource: string;
+  fragmentSource: string;
+  uniformLocations: Map<string, WebGLUniformLocation | null>;
+  attributeLocations: Map<string, number>;
+  /** How many material entries hold this program; it is deleted when the last lets go. */
+  usedTimes: number;
+}
+
 interface ProgramEntry {
   program: MaterialProgram;
   /** The `version` of the material the program was built from. */
   version: number;
-  glProgram: WebGLProgram;
-  uniformLocations: Map<string, WebGLUniformLocation | null>;
-  attributeLocations: Map<string, number>;
+  /** The shared compiled program and its locations. */
+  compiled: CompiledProgram;
 }
 
 /** The buffers a geometry draws from, by attribute name, as its last draw found them. */
@@ -95,7 +113,27 @@ export class WebGLRenderer {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
 
-  private programs = new Map<NodeMaterial, Map<string, ProgramEntry>>();
+  /**
+   * The programs of each material, by the signature they were built for.
+   * Weak, so a material dropped without `dispose()` does not keep its entry
+   * alive; the compiled programs themselves are held in `compiledPrograms`
+   * until the last material entry lets go.
+   */
+  private programs = new WeakMap<NodeMaterial, Map<string, ProgramEntry>>();
+  /** Every compiled program, by its graph key, shared across materials. */
+  private compiledPrograms = new Map<string, CompiledProgram>();
+  /** Every compiled shader stage, by its type and source, shared across programs. */
+  private shaderStages = new Map<string, { shader: WebGLShader; usedTimes: number }>();
+  /** The materials whose `dispose` event this renderer listens for. */
+  private materials = new Set<NodeMaterial>();
+  /** The program, material and camera of the last draw, so redundant binds and uploads are skipped. */
+  private currentProgram: WebGLProgram | null = null;
+  private currentMaterial: NodeMaterial | null = null;
+  private currentCamera: Camera | null = null;
+  /** The light set of the frame being drawn, read once per `render`. */
+  private frameLights = "";
+  /** The frame's light signature, filled by the same walk that collects its meshes. */
+  private lights = new LightSignature();
   /** The buffers of each geometry this renderer drew, whose attributes it frees when the geometry is disposed. */
   private geometryBuffers = new Map<BufferGeometry, GeometryBuffers>();
   /**
@@ -246,9 +284,21 @@ export class WebGLRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
 
+    // A new frame re-reads the state it needs; the program and material of the
+    // last draw must not stop the first draw of this frame from binding and
+    // uploading its own.
+    this.currentProgram = null;
+    this.currentMaterial = null;
+    this.currentCamera = null;
+
     const order = this.frameOrder;
     order.clear();
+    // The frame's meshes and its light set come from the same walk: this is the
+    // signature every mesh of the frame compiles against, read once rather than
+    // once per mesh, as three.js reads the lights it projects with.
+    this.lights.clear();
     scene.traverseVisible(this.collectVisible);
+    this.frameLights = this.lights.value;
     order.sort(camera);
     try {
       for (const mesh of order.meshes) {
@@ -269,8 +319,9 @@ export class WebGLRenderer {
   /** The meshes of the frame `render` is drawing, opaque ones first and transparent ones back to front. */
   private frameOrder = new FrameOrder();
 
-  /** Adds a mesh of the frame to `frameOrder`; made once, so a frame allocates no callback. */
+  /** Adds a mesh of the frame to `frameOrder` and its lights to the signature; made once, so a frame allocates no callback. */
   private collectVisible = (object: Object3D): void => {
+    this.lights.note(object);
     if (object.isMesh) this.frameOrder.add(object as Mesh);
   };
 
@@ -416,17 +467,28 @@ export class WebGLRenderer {
   }
 
   private drawMesh(mesh: Mesh, scene: Scene, camera: Camera): void {
-    const material = mesh.material;
-    if (!(material as NodeMaterial).isNodeMaterial) return;
+    const material = mesh.material as NodeMaterial;
+    if (!material.isNodeMaterial) return;
     const instancing = (mesh as InstancedMesh).isInstancedMesh === true;
     const instancingColor = instancing && (mesh as InstancedMesh).instanceColor !== null;
     this.usedTextureUnits.clear();
-    const entry = this.ensureProgram(material as NodeMaterial, scene, instancing, instancingColor);
+    const entry = this.ensureProgram(material, scene, instancing, instancingColor);
     const gl = this.gl;
-
-    gl.useProgram(entry.glProgram);
+    const programChanged = this.currentProgram !== entry.compiled.glProgram;
+    if (programChanged) {
+      gl.useProgram(entry.compiled.glProgram);
+      this.currentProgram = entry.compiled.glProgram;
+    }
+    const materialChanged = this.currentMaterial !== material;
+    const cameraChanged = this.currentCamera !== camera;
     this.setRenderState(material, isMirrored(mesh));
-    this.uploadUniforms(entry, mesh, camera);
+    this.uploadUniforms(entry, mesh, camera, {
+      program: programChanged,
+      material: materialChanged,
+      camera: cameraChanged,
+    });
+    this.currentMaterial = material;
+    this.currentCamera = camera;
     this.bindGeometry(mesh, entry, mesh.geometry);
 
     const geometry = mesh.geometry;
@@ -488,10 +550,23 @@ export class WebGLRenderer {
     }
   }
 
-  private uploadUniforms(entry: ProgramEntry, mesh: Mesh, camera: Camera): void {
+  private uploadUniforms(
+    entry: ProgramEntry,
+    mesh: Mesh,
+    camera: Camera,
+    refresh: { program: boolean; material: boolean; camera: boolean },
+  ): void {
     const gl = this.gl;
+    // Camera uniforms change with the camera or the program; material and
+    // renderer uniforms with the material or the program. Object uniforms are
+    // the mesh's and go every draw. A material's value function therefore has
+    // to be independent of the mesh, as in three.js.
+    const uploadCamera = refresh.camera || refresh.program;
+    const uploadMaterial = refresh.material || refresh.program;
     for (const binding of entry.program.uniforms) {
-      const location = entry.uniformLocations.get(binding.node.name);
+      if (binding.scope === "camera" && !uploadCamera) continue;
+      if ((binding.scope === "material" || binding.scope === "renderer") && !uploadMaterial) continue;
+      const location = entry.compiled.uniformLocations.get(binding.node.name);
       if (location == null) continue;
       let value: number[] | UniformValue<ShaderType> | undefined;
       if (binding.scope === "camera") {
@@ -512,12 +587,14 @@ export class WebGLRenderer {
 
     // Samplers: bind each material texture to a unit and point the sampler at it.
     // A sampler without a texture gets a black one, so it never reads another's unit.
-    for (const sampler of entry.program.samplers) {
-      const location = entry.uniformLocations.get(sampler.name);
-      if (location == null) continue;
-      const texture = sampler.texture() ?? blankTexture(this.blankTextures, sampler.type);
-      const unit = this.bindTexture(texture, sampler.type);
-      gl.uniform1i(location, unit);
+    if (uploadMaterial) {
+      for (const sampler of entry.program.samplers) {
+        const location = entry.compiled.uniformLocations.get(sampler.name);
+        if (location == null) continue;
+        const texture = sampler.texture() ?? blankTexture(this.blankTextures, sampler.type);
+        const unit = this.bindTexture(texture, sampler.type);
+        gl.uniform1i(location, unit);
+      }
     }
   }
 
@@ -776,7 +853,7 @@ export class WebGLRenderer {
     instancing: boolean,
     instancingColor: boolean,
   ): ProgramEntry {
-    const signature = programSignature(lightsSignature(scene), instancing, instancingColor);
+    const signature = programSignature(this.frameLights, instancing, instancingColor);
     let bySignature = this.programs.get(material);
     const entry = bySignature?.get(signature);
     if (entry && entry.version === material.version) {
@@ -784,14 +861,41 @@ export class WebGLRenderer {
     }
 
     const program = material.build(scene, { instancing, instancingColor });
-    const gl = this.gl;
     const precision = shaderPrecision(material, this.precision);
+    const key = materialProgramKey(program, precision);
+    const compiled = this.acquireCompiled(key, program, precision);
 
-    const vertexShader = this.compileShader(compileGlsl.vertex(program.vertexRoot, { precision }), gl.VERTEX_SHADER);
-    const fragmentShader = this.compileShader(
-      compileGlsl.fragment(program.fragmentRoot, { precision }),
-      gl.FRAGMENT_SHADER,
-    );
+    const built: ProgramEntry = { program, version: material.version, compiled };
+    if (!bySignature) {
+      bySignature = new Map();
+      this.programs.set(material, bySignature);
+      this.trackMaterial(material);
+    }
+    const previous = bySignature.get(signature);
+    bySignature.set(signature, built);
+    // The entry this one replaces is never drawn again, so it lets go of the
+    // program it shared; the last material holding that program deletes it.
+    if (previous) this.releaseCompiled(previous.compiled);
+    return built;
+  }
+
+  /**
+   * The compiled program for `key`, made if this renderer holds none, shared by
+   * every material whose graph gives that key. Its source is generated only on
+   * a miss: a material that shares the program does not regenerate it.
+   */
+  private acquireCompiled(key: string, program: MaterialProgram, precision: GLSLPrecision): CompiledProgram {
+    let compiled = this.compiledPrograms.get(key);
+    if (compiled) {
+      compiled.usedTimes++;
+      return compiled;
+    }
+
+    const gl = this.gl;
+    const vertexSource = compileGlsl.vertex(program.vertexRoot, { precision });
+    const fragmentSource = compileGlsl.fragment(program.fragmentRoot, { precision });
+    const vertexShader = this.acquireShader(gl.VERTEX_SHADER, vertexSource);
+    const fragmentShader = this.acquireShader(gl.FRAGMENT_SHADER, fragmentSource);
     const glProgram = gl.createProgram()!;
     gl.attachShader(glProgram, vertexShader);
     gl.attachShader(glProgram, fragmentShader);
@@ -813,17 +917,78 @@ export class WebGLRenderer {
 
     const attributeLocations = new Map<string, number>();
     for (const attribute of program.attributes) {
-      attributeLocations.set(attribute.node.name, gl.getAttribLocation(glProgram, attribute.node.name));
+      // Keyed by the binding name the material binds under, so a program shared
+      // with a material that numbers its own attribute nodes differently is
+      // read by that material too. The lookup itself uses the name the linked
+      // shader declares, which is this program's.
+      attributeLocations.set(attribute.name, gl.getAttribLocation(glProgram, attribute.node.name));
     }
 
-    const built: ProgramEntry = { program, version: material.version, glProgram, uniformLocations, attributeLocations };
-    if (!bySignature) {
-      bySignature = new Map();
-      this.programs.set(material, bySignature);
-    }
-    bySignature.set(signature, built);
-    return built;
+    compiled = {
+      key,
+      glProgram,
+      vertexSource,
+      fragmentSource,
+      uniformLocations,
+      attributeLocations,
+      usedTimes: 1,
+    };
+    this.compiledPrograms.set(key, compiled);
+    return compiled;
   }
+
+  /** Lets go of one material's hold on `compiled`, deleting it when the last does. */
+  private releaseCompiled(compiled: CompiledProgram): void {
+    if (--compiled.usedTimes > 0) return;
+    this.gl.deleteProgram(compiled.glProgram);
+    this.releaseShader(this.gl.VERTEX_SHADER, compiled.vertexSource);
+    this.releaseShader(this.gl.FRAGMENT_SHADER, compiled.fragmentSource);
+    this.compiledPrograms.delete(compiled.key);
+  }
+
+  /** The shader for `source`, compiled if this renderer holds none, shared by every program that uses it. */
+  private acquireShader(type: number, source: string): WebGLShader {
+    const key = shaderStageKey(type, source);
+    const held = this.shaderStages.get(key);
+    if (held) {
+      held.usedTimes++;
+      return held.shader;
+    }
+    const shader = this.compileShader(source, type);
+    this.shaderStages.set(key, { shader, usedTimes: 1 });
+    return shader;
+  }
+
+  /** Lets go of one program's hold on a shader stage, deleting it when the last does. */
+  private releaseShader(type: number, source: string): void {
+    const key = shaderStageKey(type, source);
+    const held = this.shaderStages.get(key);
+    if (!held) return;
+    if (--held.usedTimes === 0) {
+      this.gl.deleteShader(held.shader);
+      this.shaderStages.delete(key);
+    }
+  }
+
+  /**
+   * Listen for `material`'s `dispose` event and keep the listener until this
+   * renderer is disposed. A material drawn again after disposing builds its
+   * programs afresh, and this renderer is still listening for it.
+   */
+  private trackMaterial(material: NodeMaterial): void {
+    if (this.materials.has(material)) return;
+    this.materials.add(material);
+    material.addEventListener("dispose", this.onMaterialDispose);
+  }
+
+  /** Frees the programs of a material that asked to be disposed, without forgetting the material. */
+  private onMaterialDispose = (event: unknown): void => {
+    const material = (event as { target: NodeMaterial }).target;
+    const bySignature = this.programs.get(material);
+    if (!bySignature) return;
+    for (const entry of bySignature.values()) this.releaseCompiled(entry.compiled);
+    this.programs.delete(material);
+  };
 
   private compileShader(source: string, type: number): WebGLShader {
     const gl = this.gl;
@@ -855,7 +1020,7 @@ export class WebGLRenderer {
 
     for (const attribute of entry.program.attributes) {
       const attr = geometryAttribute(mesh, geometry, attribute.name);
-      const location = entry.attributeLocations.get(attribute.node.name);
+      const location = entry.compiled.attributeLocations.get(attribute.name);
       if (location == null) continue;
       // A matrix spans a location for each column, consecutive from the one the GLSL linker handed.
       const { columns, kind } = attributeShape(attribute.node._t);
@@ -993,11 +1158,7 @@ export class WebGLRenderer {
     return buffer;
   }
 
-  private deleteRenderTarget(
-    target: WebGLRenderTarget,
-    entry: RenderTargetEntry,
-    gl = this.gl,
-  ): void {
+  private deleteRenderTarget(target: WebGLRenderTarget, entry: RenderTargetEntry, gl = this.gl): void {
     gl.deleteFramebuffer(entry.framebuffer);
     gl.deleteTexture(entry.color);
     gl.deleteRenderbuffer(entry.depth);
@@ -1006,9 +1167,12 @@ export class WebGLRenderer {
 
   dispose(): void {
     const gl = this.gl;
-    for (const bySignature of this.programs.values()) {
-      for (const entry of bySignature.values()) gl.deleteProgram(entry.glProgram);
-    }
+    for (const material of this.materials) material.removeEventListener("dispose", this.onMaterialDispose);
+    for (const compiled of this.compiledPrograms.values()) gl.deleteProgram(compiled.glProgram);
+    for (const held of this.shaderStages.values()) gl.deleteShader(held.shader);
+    this.materials.clear();
+    this.compiledPrograms.clear();
+    this.shaderStages.clear();
     for (const geometry of this.geometryBuffers.keys()) this.releaseGeometry(geometry);
     for (const attribute of this.meshAttributes) this.releaseAttribute(attribute);
     for (const [texture, glTexture] of this.textures) {
@@ -1018,11 +1182,19 @@ export class WebGLRenderer {
     for (const [target, entry] of this.renderTargets) this.deleteRenderTarget(target, entry);
     gl.deleteVertexArray(this.vertexArray);
     this.vertexArray = null;
-    this.programs.clear();
+    this.programs = new WeakMap();
+    this.currentProgram = null;
+    this.currentMaterial = null;
+    this.currentCamera = null;
     this.meshAttributes.clear();
     this.textures.clear();
     this.boundAttributeLocations.clear();
   }
+}
+
+/** The cache key of a shader stage: its type and the exact source compiled. */
+function shaderStageKey(type: number, source: string): string {
+  return `${type}\u0000${source}`;
 }
 
 /** The state a render changes. */

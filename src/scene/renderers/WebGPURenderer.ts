@@ -21,6 +21,7 @@ import type { Texture } from "../textures/Texture";
 import { DataTexture } from "../textures/DataTexture";
 import type { NodeMaterial, MaterialProgram } from "../materials/NodeMaterial";
 import type { SamplerShaderType } from "../materials/nodes/Builder";
+import { materialProgramKey } from "../materials/nodes/cacheKey";
 import { Blending, Side } from "../materials/Material";
 import {
   blankTexture,
@@ -31,7 +32,7 @@ import {
   isIntegerSampler,
   mergedUpdateRanges,
   objectUniformValue,
-  lightsSignature,
+  LightSignature,
   samplerDimension,
   samplerSampleType,
   toBufferView,
@@ -65,6 +66,8 @@ interface PipelineEntry {
   program: MaterialProgram;
   /** The `version` of the material the pipeline was built from. */
   version: number;
+  /** The modules, layouts and pipelines shared with every material of the same graph. */
+  compiled: CompiledPipeline;
   /** The uniform buffer's group, which nothing invalidates. */
   bindGroup: GPUBindGroup;
   /**
@@ -76,28 +79,52 @@ interface PipelineEntry {
    */
   textureBindGroup: GPUBindGroup | null;
   samplerBindGroup: GPUBindGroup | null;
-  /** The layout of the uniform buffer's group, which no texture changes. */
-  uniformLayout: GPUBindGroupLayout;
-  /** The texture, sampler and pipeline layouts, for the textures the samplers read when they were built. */
+  /** The layout of this material's textures and samplers, for the textures it points at. */
   layouts: PipelineLayouts;
-  /**
-   * One entry per texture binding, and per sampler binding, of those groups,
-   * with the index in `program.samplers` of the sampler it binds.
-   */
-  textureBindings: { name: string; sampler: number; type: SamplerShaderType; binding: number }[];
-  samplerBindings: { name: string; sampler: number; binding: number }[];
   /** Ring of uniform slots so per-draw writes never race the previous draw. */
   ringBuffer: GPUBuffer;
   slotSize: number;
   slots: number;
   /** Frames in a row the ring has held more than four times the slots the frame needed. */
   oversizedFrames: number;
-  layoutMembers: { name: string; type: string; offset: number; size: number; length?: number }[];
   /** Where `packUniforms` lays one draw's uniforms out before it writes them to the ring. */
   scratch: UniformScratch;
-  /** What a render pipeline of this program is built from, beside its layout. */
-  pipelineDescriptor: Omit<GPURenderPipelineDescriptor, "vertex" | "layout"> & { vertexModule: GPUShaderModule };
-  /** One render pipeline for each set of vertex formats the meshes drawn with this program hold. */
+  /** One frame's mesh-independent uniforms, which every draw of this material then copies. */
+  base: UniformScratch;
+}
+
+/**
+ * The GPU objects a material graph compiles to, shared by every material whose
+ * graph gives the same `materialProgramKey`: the WGSL modules, the uniform
+ * layout and its members, and the render pipelines. The per-material uniform
+ * ring and texture groups stay on `PipelineEntry`, since values and textures
+ * differ between materials.
+ */
+interface CompiledPipeline {
+  key: string;
+  /** How many material entries hold this compilation; it is dropped when the last lets go. */
+  usedTimes: number;
+  vertexModule: GPUShaderModule;
+  fragmentModule: GPUShaderModule;
+  /** The uniform buffer's group layout, which no texture changes. */
+  uniformLayout: GPUBindGroupLayout;
+  /**
+   * The texture, sampler and pipeline layouts, one for each set of samplers
+   * that read a texture the device cannot filter. A material picks the one its
+   * textures need.
+   */
+  layouts: Map<number, PipelineLayouts>;
+  /**
+   * One entry per texture binding, and per sampler binding, of those groups,
+   * with the index in `program.samplers` of the sampler it binds.
+   */
+  textureBindings: { name: string; sampler: number; type: SamplerShaderType; binding: number }[];
+  samplerBindings: { name: string; sampler: number; binding: number }[];
+  layoutMembers: { name: string; type: string; offset: number; size: number; length?: number }[];
+  slotSize: number;
+  /** What a render pipeline of this program is built from, beside its layout and material state. */
+  pipelineDescriptor: Omit<GPURenderPipelineDescriptor, "vertex" | "layout">;
+  /** One render pipeline for each set of render state and vertex formats a draw uses. */
   variants: Map<string, PipelineVariant>;
 }
 
@@ -162,7 +189,20 @@ export class WebGPURenderer {
   context: GPUCanvasContext;
   format: GPUTextureFormat;
 
-  private pipelines = new Map<NodeMaterial, Map<string, PipelineEntry>>();
+  /**
+   * The pipelines of each material, by the signature they were built for. Weak,
+   * so a material dropped without `dispose()` does not keep its entry alive;
+   * the compiled pipelines are held until the last material entry lets go.
+   */
+  private pipelines = new WeakMap<NodeMaterial, Map<string, PipelineEntry>>();
+  /** Every compiled pipeline, by its graph key, shared across materials. */
+  private compiledPipelines = new Map<string, CompiledPipeline>();
+  /** The materials whose `dispose` event this renderer listens for. */
+  private materials = new Set<NodeMaterial>();
+  /** The light set of the frame being drawn, read once per `render`. */
+  private frameLights = "";
+  /** The frame's light signature, filled by the same walk that collects its meshes. */
+  private lights = new LightSignature();
   /** The draws of the frame being recorded, kept between frames so recording one allocates nothing. */
   private frameMeshes: Mesh[] = [];
   private frameEntries: PipelineEntry[] = [];
@@ -289,8 +329,13 @@ export class WebGPURenderer {
     frameSlots.clear();
     const order = this.frameOrder;
     order.clear();
+    // The frame's meshes and its light set come from the same walk: this is the
+    // signature every mesh of the frame compiles against, read once rather than
+    // once per mesh, as three.js reads the lights it projects with.
+    this.lights.clear();
     try {
       scene.traverseVisible(this.collectVisible);
+      this.frameLights = this.lights.value;
       order.sort(camera);
       for (const mesh of order.meshes) {
         const material = mesh.material;
@@ -311,9 +356,7 @@ export class WebGPURenderer {
         frameVariants.push(this.pipelineVariant(entry, frameMeshes[draw]!));
       }
       // Every draw's uniforms are written before the frame is submitted, so each draw needs a slot of its own.
-      for (const bySignature of this.pipelines.values()) {
-        for (const entry of bySignature.values()) this.fitRing(entry, frameDrawCounts.get(entry) ?? 0);
-      }
+      this.forEachEntry((entry) => this.fitRing(entry, frameDrawCounts.get(entry) ?? 0));
 
       // After the draws are collected, so an attribute that is refused leaves no half-recorded frame.
       const encoder = device.createCommandEncoder();
@@ -404,8 +447,9 @@ export class WebGPURenderer {
   /** The meshes of the frame `render` is drawing, opaque ones first and transparent ones back to front. */
   private frameOrder = new FrameOrder();
 
-  /** Adds a mesh of the frame to `frameOrder`; made once, so a frame allocates no callback. */
+  /** Adds a mesh of the frame to `frameOrder` and its lights to the signature; made once, so a frame allocates no callback. */
   private collectVisible = (object: Object3D): void => {
+    this.lights.note(object);
     if (object.isMesh) this.frameOrder.add(object as Mesh);
   };
 
@@ -429,34 +473,50 @@ export class WebGPURenderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     entry.bindGroup = this.device.createBindGroup({
-      layout: entry.uniformLayout,
+      layout: entry.compiled.uniformLayout,
       entries: [{ binding: 0, resource: { buffer: entry.ringBuffer, offset: 0, size: entry.slotSize } }],
     });
     entry.slots = slots;
   }
 
   private packUniforms(entry: PipelineEntry, mesh: Mesh, camera: Camera, slotIndex: number): void {
-    const { scratch } = entry;
-    scratch.f32.fill(0);
-    for (const binding of entry.program.uniforms) {
-      const member = entry.layoutMembers.find((m) => m.name === binding.node.name);
-      if (!member) continue;
-      let value: number[] | UniformValue<ShaderType> | undefined;
-      if (binding.scope === "camera") {
-        value = cameraUniformValue(binding.name, camera);
-      } else if (binding.scope === "object") {
-        value = objectUniformValue(binding.name, mesh);
-      } else if (binding.scope === "renderer") {
-        value = rendererUniformValue(binding.name, this.frameWidth, this.frameHeight);
-      } else {
-        value = binding.value?.({ camera, mesh });
-        // Only a material's value comes from the user; the renderer computes the others in their shape.
-        assertHostShape(WEBGPU_RENDERER, "uniform", binding.node.name, binding.node._t as string, value);
+    const { scratch, base, compiled } = entry;
+    // The camera, material and renderer uniforms do not depend on the mesh, so
+    // the first draw of this material in a frame lays them out once; later
+    // draws copy that and overwrite only the object uniforms, as three.js
+    // uploads material uniforms once per material and object ones per draw.
+    if (slotIndex === 0) {
+      base.f32.fill(0);
+      for (const binding of entry.program.uniforms) {
+        if (binding.scope === "object") continue;
+        const member = compiled.layoutMembers.find((m) => m.name === binding.node.name);
+        if (!member) continue;
+        let value: number[] | UniformValue<ShaderType> | undefined;
+        if (binding.scope === "camera") {
+          value = cameraUniformValue(binding.name, camera);
+        } else if (binding.scope === "renderer") {
+          value = rendererUniformValue(binding.name, this.frameWidth, this.frameHeight);
+        } else {
+          value = binding.value?.({ camera, mesh });
+          // Only a material's value comes from the user; the renderer computes the others in their shape.
+          assertHostShape(WEBGPU_RENDERER, "uniform", binding.node.name, binding.node._t as string, value);
+        }
+        // A name the renderer has no value for reads zero, as the base was cleared.
+        if (value === undefined) continue;
+        writeUniformMember(base, member, value);
       }
-      // A name the renderer has no value for reads zero, as the scratch was cleared.
+    }
+    scratch.f32.set(base.f32);
+
+    for (const binding of entry.program.uniforms) {
+      if (binding.scope !== "object") continue;
+      const member = compiled.layoutMembers.find((m) => m.name === binding.node.name);
+      if (!member) continue;
+      const value = objectUniformValue(binding.name, mesh);
       if (value === undefined) continue;
       writeUniformMember(scratch, member, value);
     }
+
     this.device.queue.writeBuffer(
       entry.ringBuffer,
       slotIndex * entry.slotSize,
@@ -472,16 +532,15 @@ export class WebGPURenderer {
     instancing: boolean,
     instancingColor: boolean,
   ): PipelineEntry | null {
-    const signature = programSignature(lightsSignature(scene), instancing, instancingColor);
+    const signature = programSignature(this.frameLights, instancing, instancingColor);
     let bySignature = this.pipelines.get(material);
     const entry = bySignature?.get(signature);
     if (entry && entry.version === material.version) {
       // A texture that now can or cannot be filtered needs other layouts, not another program.
       const unfilterable = this.unfilterableSamplers(entry.program);
       if (unfilterable !== entry.layouts.unfilterable) {
-        entry.layouts = this.layOut(entry.uniformLayout, entry.textureBindings, entry.samplerBindings, unfilterable);
-        // A pipeline or bind group made for the old layouts cannot bind the textures.
-        entry.variants.clear();
+        entry.layouts = this.layoutsFor(entry.compiled, unfilterable);
+        // A bind group made for the old layouts cannot bind the textures.
         entry.textureBindGroup = null;
         entry.samplerBindGroup = null;
       }
@@ -494,8 +553,63 @@ export class WebGPURenderer {
     }
 
     const program = material.build(scene, { instancing, instancingColor });
+    const compiled = this.acquireCompiled(materialProgramKey(program), program);
     const device = this.device;
+    const slotSize = compiled.slotSize;
+    const slots = UNIFORM_SLOTS;
+    const ringBuffer = device.createBuffer({
+      size: slotSize * slots,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
 
+    const built: PipelineEntry = {
+      program,
+      version: material.version,
+      compiled,
+      bindGroup: device.createBindGroup({
+        layout: compiled.uniformLayout,
+        entries: [{ binding: 0, resource: { buffer: ringBuffer, offset: 0, size: slotSize } }],
+      }),
+      textureBindGroup: null,
+      samplerBindGroup: null,
+      layouts: this.layoutsFor(compiled, this.unfilterableSamplers(program)),
+      ringBuffer,
+      slotSize,
+      slots,
+      oversizedFrames: 0,
+      scratch: uniformScratch(slotSize),
+      base: uniformScratch(slotSize),
+    };
+    this.bindTextures(built);
+    if (!bySignature) {
+      bySignature = new Map();
+      this.pipelines.set(material, bySignature);
+      this.trackMaterial(material);
+    }
+    const previous = bySignature.get(signature);
+    bySignature.set(signature, built);
+    // The entry this one replaces is never drawn again, so its ring goes with
+    // it, and it lets go of the compilation it shared.
+    if (previous) {
+      previous.ringBuffer.destroy();
+      this.releaseCompiled(previous.compiled);
+    }
+    return built;
+  }
+
+  /**
+   * The compiled GPU objects for `key`, made if this renderer holds none,
+   * shared by every material whose graph gives that key. The WGSL and the
+   * layouts are generated only on a miss.
+   */
+  private acquireCompiled(key: string, program: MaterialProgram): CompiledPipeline {
+    let compiled = this.compiledPipelines.get(key);
+    if (compiled) {
+      compiled.usedTimes++;
+      return compiled;
+    }
+
+    const device = this.device;
     // The same list goes to both stages and to the layout, since each stage
     // alone reads a different subset of the uniforms.
     const declaredUniforms = program.uniforms.map((u) => u.node);
@@ -507,14 +621,6 @@ export class WebGPURenderer {
     });
     const fragmentModule = device.createShaderModule({
       code: compileWgsl.fragment(program.fragmentRoot, { uniforms: declaredUniforms, samplers: declaredSamplers }),
-    });
-    const layoutMembers = layout.members;
-
-    const slotSize = Math.max(256, Math.ceil(layout.size / 256) * 256);
-    const slots = UNIFORM_SLOTS;
-    const ringBuffer = device.createBuffer({
-      size: slotSize * slots,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     // Both stages number the textures (group 1) and the samplers of the float
@@ -542,20 +648,25 @@ export class WebGPURenderer {
         },
       ],
     });
-    const cullMode: GPUCullMode =
-      material.side === Side.FrontSide ? "back" : material.side === Side.BackSide ? "front" : "none";
 
-    const built: PipelineEntry = {
-      program,
-      version: material.version,
+    compiled = {
+      key,
+      usedTimes: 1,
+      vertexModule,
+      fragmentModule,
+      uniformLayout,
+      layouts: new Map(),
+      textureBindings,
+      samplerBindings,
+      layoutMembers: layout.members,
+      slotSize: Math.max(256, Math.ceil(layout.size / 256) * 256),
       pipelineDescriptor: {
-        vertexModule,
         fragment: {
           module: fragmentModule,
           entryPoint: "main",
           targets: [{ format: this.format }],
         },
-        primitive: { topology: "triangle-list", cullMode },
+        primitive: { topology: "triangle-list" },
         depthStencil: {
           format: "depth24plus",
           depthWriteEnabled: true,
@@ -563,32 +674,57 @@ export class WebGPURenderer {
         },
       },
       variants: new Map(),
-      bindGroup: device.createBindGroup({
-        layout: uniformLayout,
-        entries: [{ binding: 0, resource: { buffer: ringBuffer, offset: 0, size: slotSize } }],
-      }),
-      textureBindGroup: null,
-      samplerBindGroup: null,
-      uniformLayout,
-      layouts: this.layOut(uniformLayout, textureBindings, samplerBindings, this.unfilterableSamplers(program)),
-      textureBindings,
-      samplerBindings,
-      ringBuffer,
-      slotSize,
-      slots,
-      oversizedFrames: 0,
-      layoutMembers,
-      scratch: uniformScratch(slotSize),
     };
-    this.bindTextures(built);
-    if (!bySignature) {
-      bySignature = new Map();
-      this.pipelines.set(material, bySignature);
+    this.compiledPipelines.set(key, compiled);
+    return compiled;
+  }
+
+  /** The layouts of `compiled` for a set of unfilterable samplers, made once and shared. */
+  private layoutsFor(compiled: CompiledPipeline, unfilterable: number): PipelineLayouts {
+    let layouts = compiled.layouts.get(unfilterable);
+    if (!layouts) {
+      layouts = this.layOut(compiled.uniformLayout, compiled.textureBindings, compiled.samplerBindings, unfilterable);
+      compiled.layouts.set(unfilterable, layouts);
     }
-    // The entry this one replaces is never drawn again, so its ring goes with it.
-    bySignature.get(signature)?.ringBuffer.destroy();
-    bySignature.set(signature, built);
-    return built;
+    return layouts;
+  }
+
+  /** Lets go of one material's hold on `compiled`, dropping it when the last does. */
+  private releaseCompiled(compiled: CompiledPipeline): void {
+    if (--compiled.usedTimes > 0) return;
+    this.compiledPipelines.delete(compiled.key);
+  }
+
+  /**
+   * Listen for `material`'s `dispose` event and keep the listener until this
+   * renderer is disposed. A material drawn again after disposing builds its
+   * pipelines afresh, and this renderer is still listening for it.
+   */
+  private trackMaterial(material: NodeMaterial): void {
+    if (this.materials.has(material)) return;
+    this.materials.add(material);
+    material.addEventListener("dispose", this.onMaterialDispose);
+  }
+
+  /** Frees the pipelines of a material that asked to be disposed, without forgetting the material. */
+  private onMaterialDispose = (event: unknown): void => {
+    const material = (event as { target: NodeMaterial }).target;
+    const bySignature = this.pipelines.get(material);
+    if (!bySignature) return;
+    for (const entry of bySignature.values()) {
+      entry.ringBuffer.destroy();
+      this.releaseCompiled(entry.compiled);
+    }
+    this.pipelines.delete(material);
+  };
+
+  /** Calls `visit` for every material entry this renderer holds. */
+  private forEachEntry(visit: (entry: PipelineEntry) => void): void {
+    for (const material of this.materials) {
+      const bySignature = this.pipelines.get(material);
+      if (!bySignature) continue;
+      for (const entry of bySignature.values()) visit(entry);
+    }
   }
 
   /**
@@ -606,7 +742,7 @@ export class WebGPURenderer {
     if (textures && !entry.textureBindGroup) {
       entry.textureBindGroup = this.device.createBindGroup({
         layout: textures,
-        entries: entry.textureBindings.map((t) => ({
+        entries: entry.compiled.textureBindings.map((t) => ({
           binding: t.binding,
           resource: this.ensureGpuTexture(programSamplers[t.sampler]!.texture(), t.type).createView(),
         })),
@@ -615,7 +751,7 @@ export class WebGPURenderer {
     if (samplers && !entry.samplerBindGroup) {
       entry.samplerBindGroup = this.device.createBindGroup({
         layout: samplers,
-        entries: entry.samplerBindings.map((s) => {
+        entries: entry.compiled.samplerBindings.map((s) => {
           const sampler = programSamplers[s.sampler]!;
           return { binding: s.binding, resource: this.ensureSampler(sampler.texture(), sampler.type) };
         }),
@@ -634,7 +770,7 @@ export class WebGPURenderer {
    * the old one.
    */
   private refreshTextures(entry: PipelineEntry): void {
-    for (const t of entry.textureBindings) {
+    for (const t of entry.compiled.textureBindings) {
       const texture = entry.program.samplers[t.sampler]!.texture();
       if (!texture || this.uploadedVersions.get(texture) === texture.version) continue;
       // Filtering or wrapping changed with it means a different sampler, and
@@ -697,13 +833,11 @@ export class WebGPURenderer {
    * `Texture` has now — or none at all, if it was disposed.
    */
   private invalidateBindGroups(texture: Texture): void {
-    for (const bySignature of this.pipelines.values()) {
-      for (const entry of bySignature.values()) {
-        if (!entry.program.samplers.some((s) => s.texture() === texture)) continue;
-        entry.textureBindGroup = null;
-        entry.samplerBindGroup = null;
-      }
-    }
+    this.forEachEntry((entry) => {
+      if (!entry.program.samplers.some((s) => s.texture() === texture)) return;
+      entry.textureBindGroup = null;
+      entry.samplerBindGroup = null;
+    });
   }
 
   /** The buffers `geometry` draws from, each attribute's and the index's uploaded first where it changed. */
@@ -817,13 +951,17 @@ export class WebGPURenderer {
    */
   private pipelineVariant(entry: PipelineEntry, mesh: Mesh): PipelineVariant {
     const material = mesh.material as RenderStateMaterial;
-    // The material's blend and depth state and the mesh's winding are part of the pipeline, read at each draw as WebGL reads them.
+    // The material's blend, depth and cull state and the mesh's winding are part
+    // of the pipeline, read at each draw as WebGL reads them. The unfilterable
+    // mask picks the layout, so two materials of one program with textures the
+    // device filters differently cannot share a pipeline.
     const mirrored = isMirrored(mesh);
-    let key = `${material.transparent},${material.blending},${material.depthTest},${material.depthWrite},${mirrored};`;
+    const cullMode = cullModeOf(material);
+    let key = `${material.transparent},${material.blending},${material.depthTest},${material.depthWrite},${cullMode},${mirrored},${entry.layouts.unfilterable};`;
     for (const attribute of entry.program.attributes) {
       key += `${geometryAttribute(mesh, mesh.geometry, attribute.name) ? "" : "-"}${this.formatOf(attribute, mesh)},`;
     }
-    const cached = entry.variants.get(key);
+    const cached = entry.compiled.variants.get(key);
     if (cached) return cached;
     const vertexFormats: VertexBufferLayout[] = [];
     let shaderLocation = 0;
@@ -845,12 +983,12 @@ export class WebGPURenderer {
       });
       shaderLocation += columns;
     }
-    const { vertexModule, ...descriptor } = entry.pipelineDescriptor;
+    const descriptor = entry.compiled.pipelineDescriptor;
     const variant = {
       pipeline: this.device.createRenderPipeline({
         ...descriptor,
         layout: entry.layouts.pipeline,
-        primitive: { ...descriptor.primitive, frontFace: mirrored ? "cw" : "ccw" },
+        primitive: { ...descriptor.primitive, cullMode, frontFace: mirrored ? "cw" : "ccw" },
         fragment: {
           ...descriptor.fragment!,
           targets: [{ format: this.format, blend: blendState(material) }],
@@ -861,7 +999,7 @@ export class WebGPURenderer {
           depthCompare: material.depthTest ? "less" : "always",
         },
         vertex: {
-          module: vertexModule,
+          module: entry.compiled.vertexModule,
           entryPoint: "main",
           buffers: vertexFormats.map((layout) => ({
             arrayStride: layout.arrayStride,
@@ -872,7 +1010,7 @@ export class WebGPURenderer {
       }),
       vertexFormats,
     };
-    entry.variants.set(key, variant);
+    entry.compiled.variants.set(key, variant);
     return variant;
   }
 
@@ -1073,8 +1211,8 @@ export class WebGPURenderer {
    */
   private layOut(
     uniformLayout: GPUBindGroupLayout,
-    textureBindings: PipelineEntry["textureBindings"],
-    samplerBindings: PipelineEntry["samplerBindings"],
+    textureBindings: CompiledPipeline["textureBindings"],
+    samplerBindings: CompiledPipeline["samplerBindings"],
     unfilterable: number,
   ): PipelineLayouts {
     const device = this.device;
@@ -1175,8 +1313,7 @@ export class WebGPURenderer {
     const color = this.device.createTexture({
       size: [target.width, target.height],
       format: this.format,
-      usage:
-        GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
     });
     const depth = this.device.createTexture({
       size: [target.width, target.height],
@@ -1250,9 +1387,8 @@ export class WebGPURenderer {
       depth.destroy();
     }
     this.renderTargets.clear();
-    for (const bySignature of this.pipelines.values()) {
-      for (const entry of bySignature.values()) entry.ringBuffer.destroy();
-    }
+    this.forEachEntry((entry) => entry.ringBuffer.destroy());
+    for (const material of this.materials) material.removeEventListener("dispose", this.onMaterialDispose);
     for (const geometry of this.geometryBuffers.keys()) this.releaseGeometry(geometry);
     for (const attribute of this.meshAttributes) this.releaseAttribute(attribute);
     for (const [texture, gpu] of this.textures) {
@@ -1262,7 +1398,10 @@ export class WebGPURenderer {
     this.depthTexture?.destroy();
     this.noDataBuffer?.destroy();
     this.noDataBuffer = null;
-    this.pipelines.clear();
+    this.pipelines = new WeakMap();
+    this.compiledPipelines.clear();
+    this.materials.clear();
+    this.frameLights = "";
     this.meshAttributes.clear();
     this.textures.clear();
     this.samplers.clear();
@@ -1294,8 +1433,19 @@ function imageSource(image: Texture["image"]): object | null {
   return image === null || ArrayBuffer.isView(image) ? null : (image as object);
 }
 
-/** What a draw's blend and depth state is read from. */
-type RenderStateMaterial = { transparent: boolean; blending: Blending; depthTest: boolean; depthWrite: boolean };
+/** What a draw's blend, depth and cull state is read from. */
+type RenderStateMaterial = {
+  transparent: boolean;
+  blending: Blending;
+  depthTest: boolean;
+  depthWrite: boolean;
+  side: Side;
+};
+
+/** The faces a material's pipeline culls, as three.js's `setMaterial` derives them. */
+function cullModeOf(material: RenderStateMaterial): GPUCullMode {
+  return material.side === Side.FrontSide ? "back" : material.side === Side.BackSide ? "front" : "none";
+}
 
 /**
  * The blend state a material asks for, as three.js sets it: none for an opaque

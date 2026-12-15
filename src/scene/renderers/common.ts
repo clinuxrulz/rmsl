@@ -122,18 +122,43 @@ export function rendererUniformValue(name: string, width: number, height: number
 }
 
 /**
- * A signature of a scene's light set, in traversal order. When it changes the
+ * A scene's light set as a signature, in traversal order. When it changes the
  * shaders a material compiled against (light uniforms are baked in) must be
  * rebuilt.
+ *
+ * A renderer fills it while collecting the frame's meshes, so a frame still
+ * walks the scene once: `clear()`, `note(object)` per object the traversal
+ * reaches, then `value`. `note` is a stable property, so the traversal reuses
+ * one callback and a frame allocates none.
  */
+export class LightSignature {
+  value = "";
+
+  /** Forget the marks of the last frame. */
+  clear(): void {
+    this.value = "";
+  }
+
+  /** Append `object`'s mark; an object that is not a light leaves the signature as it is. */
+  note = (object: unknown): void => {
+    if (object instanceof AmbientLight) this.value += "a";
+    else if (object instanceof DirectionalLight) this.value += "d";
+    else if (object instanceof PointLight) this.value += "p";
+  };
+
+  /** The signature of `scene`'s visible lights, read in one traversal of its own. */
+  read(scene: Scene): string {
+    this.clear();
+    scene.traverseVisible(this.note);
+    return this.value;
+  }
+}
+
+const sharedLights = new LightSignature();
+
+/** The signature of `scene`'s light set, in traversal order. */
 export function lightsSignature(scene: Scene): string {
-  let signature = "";
-  scene.traverseVisible((object) => {
-    if (object instanceof AmbientLight) signature += "a";
-    else if (object instanceof DirectionalLight) signature += "d";
-    else if (object instanceof PointLight) signature += "p";
-  });
-  return signature;
+  return sharedLights.read(scene);
 }
 
 /**
@@ -210,11 +235,17 @@ export function toBufferView(array: ArrayLike<number>, index = false): ArrayBuff
   return new Float32Array(array);
 }
 
+/** Orders opaque meshes by the material they draw, the order in which materials were made. */
+function byMaterialId(a: Mesh, b: Mesh): number {
+  return a.material.id - b.material.id;
+}
+
 /**
  * The meshes of one frame in the order a renderer draws them: the opaque ones
- * in scene-graph order, then the transparent ones from the farthest to the
- * nearest, so each blends over what lies behind it, as three.js orders them.
- * Kept by a renderer across frames, so ordering a frame allocates nothing.
+ * grouped by material, each group in scene-graph order, then the transparent
+ * ones from the farthest to the nearest, so each blends over what lies behind
+ * it, as three.js orders them. Kept by a renderer across frames, so ordering a
+ * frame allocates nothing.
  */
 export class FrameOrder {
   /** The meshes to draw, in order, after `sort`. */
@@ -236,7 +267,12 @@ export class FrameOrder {
 
   /** Appends the transparent meshes to `meshes`, the farthest from `camera` first. */
   sort(camera: Camera): void {
-    const { transparent, depths, position } = this;
+    // Opaque meshes are grouped by material, so draws of one material are
+    // adjacent and a renderer can upload its uniforms once, as three.js's
+    // painter sort groups them. The sort is stable, so meshes of one material
+    // keep their scene-graph order.
+    const { transparent, depths, position, meshes } = this;
+    meshes.sort(byMaterialId);
     for (let i = 0; i < transparent.length; i++) {
       // The view-space z, which grows towards the camera.
       depths[i] = position.setFromMatrixPosition(transparent[i]!.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;

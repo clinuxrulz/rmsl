@@ -1365,11 +1365,13 @@ describe("a scene renderer manages what it uploads", () => {
     material.precision = "mediump";
     const before = calls.length;
     renderer.render(scene, camera());
-    const sources = calls
-      .slice(before)
-      .filter((c) => c.name === "shaderSource")
-      .map((c) => c.args[1] as string);
-    expect(sources.filter((s) => s.includes("precision mediump float"))).toHaveLength(4);
+    const frame = calls.slice(before);
+    const sources = frame.filter((c) => c.name === "shaderSource").map((c) => c.args[1] as string);
+    // Both meshes link a new program, and every stage compiled for them asks
+    // for the new precision. The two programs share one fragment stage, which
+    // compiles once, so three sources cover the four stages.
+    expect(frame.filter((c) => c.name === "linkProgram")).toHaveLength(2);
+    expect(sources.filter((s) => s.includes("precision mediump float"))).toHaveLength(3);
   });
 
   /**
@@ -1885,8 +1887,8 @@ describe("a scene renderer manages what it uploads", () => {
     const bound = (bindings: { name: string; binding: number }[], suffix: string) =>
       bindings.map((b) => `${b.name}${suffix}@${b.binding}`);
     const samplerSuffix = "_s";
-    expect(bound(entry.textureBindings, "").sort()).toEqual(declared(1).sort());
-    expect(bound(entry.samplerBindings, samplerSuffix).sort()).toEqual(declared(2).sort());
+    expect(bound(entry.compiled.textureBindings, "").sort()).toEqual(declared(1).sort());
+    expect(bound(entry.compiled.samplerBindings, samplerSuffix).sort()).toEqual(declared(2).sort());
   });
 
   /**
